@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Self
 
 import httpx2
-import orjson
+import meteorjson
 
 from ..cache import MusicBrainzCache, TTLSettings
 
@@ -477,8 +477,8 @@ class MusicBrainzBase:
                 url=context,
             )
         try:
-            data = orjson.loads(response.content)
-        except orjson.JSONDecodeError as exc:
+            data = meteorjson.loads(response.content)
+        except meteorjson.JSONDecodeError as exc:
             raise ResponseError(f"Failed to parse response from {context}", url=context) from exc
         if not isinstance(data, dict):
             raise ResponseError(
