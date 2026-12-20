@@ -873,6 +873,74 @@ async def test_rate_limit_cap_warning_logged_once(caplog):
     assert len(warnings) == 1
 
 
+@pytest.mark.parametrize("status", [429, 503])
+async def test_retry_waits_for_reset_from_rate_limited_response(
+    httpx2_mock: respx.Router, status: int
+) -> None:
+    """A retry sleeps until the reset the failed response reported."""
+    body = _fixture("recording_search_nin_15ghosts2")
+    headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(time.time()) + 10)}
+    route = httpx2_mock.get(f"{MB}/recording").mock(
+        side_effect=[
+            respx.MockResponse(status, headers=headers),
+            respx.MockResponse(200, json=body),
+        ]
+    )
+    slept: list[float] = []
+
+    async def _record(duration: float) -> None:
+        slept.append(duration)
+
+    async with MusicBrainzClient(
+        rate_limit_interval=0.0, retry_settings=RetrySettings(max_retries=1, wait=0)
+    ) as mb:
+        with unittest.mock.patch("asyncio.sleep", new=_record):
+            await mb.search_recordings("15 Ghosts II", artist_name="Nine Inch Nails")
+    assert route.call_count == 2
+    assert max(slept) > 8.0, f"retry did not wait for the reset: {slept}"
+
+
+@pytest.mark.parametrize("status", [429, 503])
+async def test_retry_refused_when_quota_exhausted_past_cap(
+    httpx2_mock: respx.Router, status: int
+) -> None:
+    """remaining==0 with a reset beyond the effective wait stops the retry unsent."""
+    headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(time.time()) + 3600)}
+    route = httpx2_mock.get(f"{MB}/recording").respond(status, headers=headers)
+    async with MusicBrainzClient(
+        rate_limit_interval=0.0,
+        max_rate_limit_wait=0.05,
+        retry_settings=RetrySettings(max_retries=2, wait=0),
+    ) as mb:
+        with pytest.raises(RateLimitError, match="Rate limit exhausted") as excinfo:
+            await mb.search_recordings("Unknown Song")
+    assert route.call_count == 1
+    assert excinfo.value.status_code == 429
+    assert excinfo.value.url is None
+
+
+@pytest.mark.parametrize("exc_type", RETRYABLE_TRANSPORT_ERRORS)
+async def test_transport_error_retry_respects_interval(
+    httpx2_mock: respx.Router, exc_type: type[httpx2.TransportError]
+) -> None:
+    """A retry after a network error is still spaced by rate_limit_interval."""
+    body = _fixture("recording_search_nin_15ghosts2")
+    httpx2_mock.get(f"{MB}/recording").mock(
+        side_effect=[exc_type("simulated"), respx.MockResponse(200, json=body)]
+    )
+    slept: list[float] = []
+
+    async def _record(duration: float) -> None:
+        slept.append(duration)
+
+    async with MusicBrainzClient(
+        rate_limit_interval=10.0, retry_settings=RetrySettings(max_retries=1, wait=0)
+    ) as mb:
+        with unittest.mock.patch("asyncio.sleep", new=_record):
+            await mb.search_recordings("15 Ghosts II", artist_name="Nine Inch Nails")
+    assert max(slept) > 9.0, f"retry was not spaced by the interval: {slept}"
+
+
 async def test_rate_limit_wait_uncapped_when_none():
     """max_rate_limit_wait=None restores the unbounded behaviour."""
     mb = MusicBrainzClient(rate_limit_interval=0.0, max_rate_limit_wait=None)

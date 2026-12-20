@@ -160,8 +160,9 @@ class MusicBrainzBase:
 
     Rate limiting combines two strategies:
 
-    1. A fixed minimum interval between requests (asyncio lock) prevents
-       bursts when many coroutines issue requests concurrently.
+    1. A minimum interval between requests (asyncio lock), widened by the
+       X-RateLimit-* headers, applies to every attempt including retries
+       and prevents bursts when many coroutines issue requests concurrently.
     2. A configurable retry loop on 429, transient 5xx (502/503/504), and
        transient network errors lets the client recover from short overload
        periods.
@@ -333,6 +334,10 @@ class MusicBrainzBase:
         """
         GET with rate limiting and retry loop.
 
+        Every attempt, retries included, goes through _enforce_rate_limit so
+        a retry honours the X-RateLimit-* state from the response that caused
+        it; the retry_settings.wait sleep counts toward that spacing.
+
         429 and the transient-upstream 5xx codes (502, 503, 504) plus
         ConnectError, ReadError and RemoteProtocolError (an overloaded server
         dropping the connection mid-response) are retried up to
@@ -347,9 +352,10 @@ class MusicBrainzBase:
         failure from "MB has no such entity":
 
         * RateLimitError   — 429 after retries exhausted, or refused before
-          any request when quota is known spent and the reset window
-          exceeds max(max_rate_limit_wait, rate_limit_interval)
-          (status_code is 429 by analogy; nothing was sent, so url is unset)
+          an attempt (first or retry) when quota is known spent and the
+          reset window exceeds max(max_rate_limit_wait, rate_limit_interval)
+          (status_code is 429 by analogy; that attempt was not sent, so url
+          is unset)
         * ServerBusyError  — 502/503/504 after retries exhausted
         * NetworkError     — timeout, connect, read or remote protocol error
           after retries exhausted
@@ -358,7 +364,6 @@ class MusicBrainzBase:
         The 200/404/other status classification is left to the caller.
         """
         await self._ensure_session()
-        await self._enforce_rate_limit()
 
         assert self._session is not None
         max_retries = self.retry_settings.max_retries
@@ -369,6 +374,7 @@ class MusicBrainzBase:
         to_attempt = 0
 
         while True:
+            await self._enforce_rate_limit()
             try:
                 response = await self._session.get(url, params=params)
                 self.api_call_count += 1
