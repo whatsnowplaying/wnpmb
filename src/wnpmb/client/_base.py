@@ -123,10 +123,12 @@ class RetrySettings:
     Controls retry behaviour for transient HTTP failures.
 
     Attributes:
-        max_retries:     Retry budget for 429 + transient 5xx (502/503/504)
-                         responses and ConnectError.  Set to 0 to disable
-                         retries entirely.
-        wait:            Seconds to sleep between rate-limit/connect retries.
+        max_retries:     Retry budget for transient HTTP statuses (429/502/503/504
+                         from the MB API, 503 from the Cover Art Archive) and
+                         ConnectError / ReadError / RemoteProtocolError.  Set
+                         to 0 to disable retries entirely.
+        wait:            Seconds to sleep between retries counted against
+                         ``max_retries``.
         timeout_retries: Separate retry budget for TimeoutException.  Defaults
                          to 0 (no timeout retries) — appropriate for live
                          contexts where a slow server compounds the problem.
@@ -332,13 +334,14 @@ class MusicBrainzBase:
         GET with rate limiting and retry loop.
 
         429 and the transient-upstream 5xx codes (502, 503, 504) plus
-        ConnectError are retried up to retry_settings.max_retries times
-        (sleeping retry_settings.wait).  500 is intentionally excluded — it
-        can be either MB overload or a persistent server bug, so we let it
-        surface immediately as ResponseError rather than burning retry
-        budget on ambiguous errors.  TimeoutException uses a separate budget
-        (retry_settings.timeout_retries, default 0) so live callers fail
-        fast while background jobs can retry.
+        ConnectError, ReadError and RemoteProtocolError (an overloaded server
+        dropping the connection mid-response) are retried up to
+        retry_settings.max_retries times (sleeping retry_settings.wait).
+        500 is intentionally excluded — it can be either MB overload or a
+        persistent server bug, so we let it surface immediately as
+        ResponseError rather than burning retry budget on ambiguous errors.
+        TimeoutException uses a separate budget (retry_settings.timeout_retries,
+        default 0) so live callers fail fast while background jobs can retry.
 
         Raises rather than returning None so callers can distinguish transport
         failure from "MB has no such entity":
@@ -348,7 +351,8 @@ class MusicBrainzBase:
           exceeds max(max_rate_limit_wait, rate_limit_interval)
           (status_code is 429 by analogy; nothing was sent, so url is unset)
         * ServerBusyError  — 502/503/504 after retries exhausted
-        * NetworkError     — timeout or connect error after retries exhausted
+        * NetworkError     — timeout, connect, read or remote protocol error
+          after retries exhausted
         * TransportError   — any other non-retryable exception
 
         The 200/404/other status classification is left to the caller.
@@ -414,11 +418,12 @@ class MusicBrainzBase:
                     await asyncio.sleep(timeout_wait)
                     continue
                 raise NetworkError(f"Timeout after {to_attempt} retries: {url}", url=url) from exc
-            except httpx2.ConnectError as exc:
+            except (httpx2.ConnectError, httpx2.ReadError, httpx2.RemoteProtocolError) as exc:
                 if rl_attempt < max_retries:
                     rl_attempt += 1
                     logger.debug(
-                        "Connect error from %s (%s) — retrying (%d/%d)",
+                        "%s from %s (%s) — retrying (%d/%d)",
+                        type(exc).__name__,
                         url,
                         exc,
                         rl_attempt,
@@ -427,7 +432,8 @@ class MusicBrainzBase:
                     await asyncio.sleep(wait)
                     continue
                 raise NetworkError(
-                    f"Connect error after {rl_attempt} retries: {url}", url=url
+                    f"Network error ({type(exc).__name__}) after {rl_attempt} retries: {url}",
+                    url=url,
                 ) from exc
             except Exception as exc:
                 raise TransportError(f"Non-retryable error: {url}", url=url) from exc
@@ -491,14 +497,17 @@ class MusicBrainzBase:
         """GET binary image data (Cover Art Archive).
 
         CAA is a separate service with no rate limiting, so _enforce_rate_limit
-        is intentionally not called here.  503 responses are retried with the
-        same backoff as MB API calls.
+        is intentionally not called here.  503 responses and ConnectError,
+        ReadError and RemoteProtocolError are retried with the same backoff as
+        MB API calls.
 
         Raises match _get's contract so callers can dispatch structurally:
 
         * ServerBusyError — 503 after retries exhausted
-        * NetworkError    — timeout or connect error after retries exhausted
+        * NetworkError    — timeout, connect, read or remote protocol error
+          after retries exhausted
         * ResponseError   — any other non-200 status (carries status_code/url)
+        * TransportError  — any other non-retryable exception
         """
         await self._ensure_session()
         assert self._session is not None
@@ -551,11 +560,12 @@ class MusicBrainzBase:
                 raise NetworkError(
                     f"Timeout after {to_attempt} retries fetching image: {url}", url=url
                 ) from exc
-            except httpx2.ConnectError as exc:
+            except (httpx2.ConnectError, httpx2.ReadError, httpx2.RemoteProtocolError) as exc:
                 if attempt < max_retries:
                     attempt += 1
                     logger.debug(
-                        "CAA connect error from %s (%s) — retrying (%d/%d)",
+                        "CAA %s from %s (%s) — retrying (%d/%d)",
+                        type(exc).__name__,
                         url,
                         exc,
                         attempt,
@@ -563,7 +573,13 @@ class MusicBrainzBase:
                     )
                     await asyncio.sleep(wait)
                     continue
-                raise NetworkError(f"Connect error fetching image: {url}", url=url) from exc
+                raise NetworkError(
+                    f"Network error ({type(exc).__name__}) after {attempt} retries "
+                    f"fetching image: {url}",
+                    url=url,
+                ) from exc
+            except Exception as exc:
+                raise TransportError(f"Non-retryable error fetching image: {url}", url=url) from exc
 
     # ── Cache helpers ──────────────────────────────────────────────────────
 
