@@ -4,7 +4,9 @@ Async MusicBrainz API client.
 HTTP library    : httpx2 (async)
 Response format : MusicBrainz JSON (fmt=json)
 Rate limiting   : fixed minimum interval (asyncio lock) + configurable retry
-                  loop on 429 / 503 and transient network errors (RetrySettings)
+                  loop on transient HTTP statuses (MB API 429 / 502 / 503 / 504,
+                  Cover Art Archive 503) and connect, read and remote protocol
+                  errors (RetrySettings)
 Caching         : optional MusicBrainzCache implementation injected at construction
 
 Usage — context manager (preferred, reuses the HTTP session)::
