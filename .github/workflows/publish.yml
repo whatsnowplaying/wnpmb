@@ -46,6 +46,19 @@ jobs:
       contents: write
 
     steps:
+      - name: Check the tag still points at the built commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          BUILT_SHA: ${{ github.sha }}
+        run: |
+          tag_sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$REF_NAME" --jq .sha)
+          if [ "$tag_sha" != "$BUILT_SHA" ]; then
+            echo "::error::$REF_NAME now points at $tag_sha, not the built commit $BUILT_SHA"
+            exit 1
+          fi
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: dist
@@ -56,4 +69,4 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           REF_NAME: ${{ github.ref_name }}
-        run: gh release create "$REF_NAME" dist/* --title "$REF_NAME" --generate-notes
+        run: gh release create "$REF_NAME" dist/* --verify-tag --title "$REF_NAME" --generate-notes
