@@ -10,7 +10,11 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # The self-hosted mini only accepts push jobs; MusicBrainz blocks it less.
+    runs-on: >-
+      ${{ github.event_name == 'push'
+      && fromJSON('["self-hosted", "macos_arm_15"]')
+      || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -20,14 +24,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Install ICU libraries
+        if: runner.os == 'Linux'
         run: sudo apt-get install -y libicu-dev
+
+      # icu4c is provisioned on the mini, not installed by the job.
+      - name: Use runner ICU
+        if: runner.os == 'macOS'
+        run: |
+          icu="$(brew --prefix)/opt/icu4c"
+          if [ ! -d "$icu/lib/pkgconfig" ]; then
+            echo "::error::$icu is missing; link it to the runner's icu4c"
+            exit 1
+          fi
+          echo "$icu/bin" >> "$GITHUB_PATH"
+          echo "PKG_CONFIG_PATH=$icu/lib/pkgconfig" >> "$GITHUB_ENV"
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           allow-prereleases: true
-          cache: pip
+          cache: ${{ runner.os == 'Linux' && 'pip' || '' }}
+
+      # Keep packages out of the shared tool-cache interpreter.
+      - name: Create job venv
+        if: runner.os == 'macOS'
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
 
       - name: Install package
         run: pip install -e ".[dev]"
